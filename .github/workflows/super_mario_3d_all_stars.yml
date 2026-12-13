@@ -1,0 +1,151 @@
+name: Super Mario 3D All-Stars - IPA (No-BC)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GAME_NAME: Super_Mario_3D_All_Stars
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out NXNative No-BC
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: no-bc
+          path: nxnative
+
+      - name: Check nxnative has a Super Mario 3D All-Stars profile
+        working-directory: nxnative
+        run: |
+          set +e
+          echo "=== Game profiles in this nxnative ==="
+          ls dm/games
+          echo "=== Profiles mentioning All-Stars ==="
+          grep -rIl -i -E "all-stars|allstars|all stars|010049900F546000" dm/games docs 2>/dev/null | head -20
+          exit 0
+
+      - name: Check available disk space
+        run: df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          brew update
+          brew install python@3.12 xcodegen zstd glslang
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
+
+      - name: Free up disk space
+        run: |
+          set +e
+          echo "=== Before cleanup ==="
+          df -h /
+          for x in /Applications/Xcode*.app; do
+            if [ "$x" != "/Applications/Xcode_27.2.app" ]; then
+              echo "Removing $x"
+              sudo rm -rf "$x"
+            fi
+          done
+          xcrun simctl runtime delete all
+          xcrun simctl delete all
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator"
+          sudo rm -rf "$HOME/Library/Android"
+          sudo rm -rf "$HOME/.dotnet" /usr/local/share/dotnet
+          sudo rm -rf "$HOME/hostedtoolcache"
+          sudo rm -rf "$HOME/Library/Caches"/*
+          brew cleanup -s
+          rm -rf "$(brew --cache)"
+          echo "=== After cleanup ==="
+          df -h /
+          exit 0
+
+      - name: Install Python dependencies
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/nx-venv"
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd gdown
+
+      - name: Download base, update and keys
+        env:
+          BASE_URL: ${{ secrets.SUPER_MARIO_3D_ALL_STARS_BASE_NSP_URL }}
+          UPDATE_URL: ${{ secrets.SUPER_MARIO_3D_ALL_STARS_UPDATE_NSP_URL }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+        run: |
+          set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/super_mario_3d_all_stars"
+          mkdir -p "$GAME_DIR"
+
+          for name in BASE_URL PROD_KEYS; do
+            test -n "${!name}" || { echo "Missing required secret: $name"; exit 1; }
+          done
+
+          "$RUNNER_TEMP/nx-venv/bin/gdown" "$BASE_URL" -O "$GAME_DIR/Super_Mario_3D_All_Stars_Base.nsp"
+
+          EXPECTED_TOTAL=1
+          if [ -n "$UPDATE_URL" ]; then
+            "$RUNNER_TEMP/nx-venv/bin/gdown" "$UPDATE_URL" -O "$GAME_DIR/Super_Mario_3D_All_Stars_Update.nsp"
+            test -s "$GAME_DIR/Super_Mario_3D_All_Stars_Update.nsp"
+            EXPECTED_TOTAL=2
+          else
+            echo "No update URL provided, building base game only."
+          fi
+
+          printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+          TOTAL_COUNT="$(find "$GAME_DIR" -maxdepth 1 -type f -iname '*.nsp' | wc -l | tr -d ' ')"
+          echo "Total NSP files prepared: $TOTAL_COUNT"
+          test "$TOTAL_COUNT" = "$EXPECTED_TOTAL"
+          test -s "$GAME_DIR/Super_Mario_3D_All_Stars_Base.nsp"
+          test -s "$RUNNER_TEMP/prod.keys"
+          ls -lh "$GAME_DIR"
+          df -h /
+
+      - name: Build unsigned Super Mario 3D All-Stars IPA
+        working-directory: nxnative
+        env:
+          DM_NO_BC_ASTC: all
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/super_mario_3d_all_stars" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal -o "$RUNNER_TEMP/Super-Mario-3D-All-Stars.ipa"
+
+      - name: Report build results
+        if: always()
+        run: |
+          set +e +o pipefail
+          GAME_DIR="$RUNNER_TEMP/super_mario_3d_all_stars"
+          IPA="$RUNNER_TEMP/Super-Mario-3D-All-Stars.ipa"
+          echo "=== Disk space now ==="
+          df -h /
+          echo "=== Input NSP sizes ==="
+          ls -lh "$GAME_DIR"/*.nsp
+          echo "=== Output IPA ==="
+          ls -lh "$IPA" || echo "No IPA produced"
+          echo "=== Biggest folders in the build directory ==="
+          du -sh "$GAME_DIR"/* 2>/dev/null | sort -h | tail -10
+          echo "=== Shader, texture, error and failure lines in build logs ==="
+          find "$GAME_DIR" -path '*_build/logs/*' -type f -exec grep -iHE 'shader.*(fail|error)|texture.*(fail|error|unsupported)|error:|failed|skipped|unreadable' {} + | head -150
+          exit 0
+
+      - name: Upload unsigned IPA and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-mario-3d-all-stars-unsigned-ipa
+          path: |
+            ${{ runner.temp }}/Super-Mario-3D-All-Stars.ipa
+            ${{ runner.temp }}/super_mario_3d_all_stars/*_build/logs/**
+            ${{ runner.temp }}/super_mario_3d_all_stars/*_build/profile/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/prod.keys"
